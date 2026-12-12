@@ -547,8 +547,8 @@ class ExpertsMxfp8:
                  base: tuple | None = None):
         """`base_layout` and `base` (see above) are None for a pack whose every layer is MXFP8, with no other pack to keep."""
         ce = CheckpointExperts(ck)
-        if not ce.quantized or ce.source_form != "bf16":
-            raise S.ConvertError("--experts-mxfp8 rounds a BF16 checkpoint's experts; this checkpoint's are not BF16")
+        if not ce.quantized or ce.source_form not in ("bf16", "fp8"):
+            raise S.ConvertError("--experts-mxfp8 rounds BF16 or block-FP8 experts; this checkpoint's are not BF16 or FP8")
         tc = ck.text
         self.h, self.ff = int(tc["hidden_size"]), int(tc["moe_intermediate_size"])
         if self.h % 128 or self.ff % 128:
@@ -598,6 +598,87 @@ class ExpertsMxfp8:
         return ("layers " + ", ".join(map(str, sorted(self.layers))) + ": rounded once from the BF16 weights to MXFP8 "
                 "(type 46; gate, up and down): per 32 values the UE8M0 scale that brings the largest magnitude within "
                 "448, E4M3 to nearest (ties to even); no tail")
+
+
+Q8_0 = 8
+
+
+def q8_0_expert_bytes(h: int, ff: int) -> int:
+    """A Q8_0 expert blob [gate | up | down]: 34 bytes per 32 values, no tail (h and ff multiples of 32)."""
+    return 2 * ff * (h // 32 * 34) + h * (ff // 32 * 34)
+
+
+def _q8_0_expert_job(entries):
+    """Q8_0 blobs of a run of BF16/FP8 experts ([expert][role] source entries), or a message on a non-finite value."""
+    out = []
+    for ex in entries:
+        for ent in ex:
+            x = _source_matrix(ent)
+            if isinstance(x, str):
+                return x
+            out.append(S.q8_0(x))
+    return b"".join(out)
+
+
+class ExpertsQ8_0:
+    """The routed experts of `layers` rounded once from a BF16/FP8 checkpoint's weights to Q8_0 (type 8), gate, up
+    and down alike; every other layer keeps its blobs in `base`."""
+
+    GROUP = 8
+
+    def __init__(self, ck: Checkpoint, layers: list[int], base_layout: list[tuple[int, int, int, int, int]] | None = None,
+                 base: tuple | None = None):
+        ce = CheckpointExperts(ck)
+        if not ce.quantized or ce.source_form not in ("bf16", "fp8"):
+            raise S.ConvertError("--experts-q8-0 rounds BF16 or block-FP8 experts; this checkpoint's are not BF16 or FP8")
+        tc = ck.text
+        self.h, self.ff = int(tc["hidden_size"]), int(tc["moe_intermediate_size"])
+        if self.h % 32 or self.ff % 32:
+            raise S.ConvertError(f"Q8_0 experts need widths that are multiples of 32, not {self.h} x {self.ff}")
+        self.n_layers, self.n_expert = ce.n_layers, ce.n_expert
+        bad = sorted(set(layers) - set(range(self.n_layers)))
+        if bad:
+            raise S.ConvertError(f"--experts-q8-0: layers {bad} do not exist (the model has {self.n_layers})")
+        if base_layout is None:
+            if sorted(set(layers)) != list(range(self.n_layers)):
+                raise S.ConvertError(f"--experts-q8-0 without a base pack names every layer (0-{self.n_layers - 1})")
+            base_layout, base = [(l, Q8_0, Q8_0, 0, 0) for l in range(self.n_layers)], (None, 0)
+        if [x[0] for x in base_layout] != list(range(self.n_layers)):
+            raise S.ConvertError("the base pack's expert layout does not list every layer once, in order")
+        self.layers = frozenset(layers)
+        self.entries = [[[ex[r] for r in range(3)] for ex in layer] for layer in ce.entries]
+        self.base_path, self.base_off = base
+        self.blob = q8_0_expert_bytes(self.h, self.ff)
+        self.layout, off = [], 0
+        for l, gt, dt, boff, bb in base_layout:
+            if l in self.layers:
+                gt, dt, bb = Q8_0, Q8_0, self.blob
+            self.layout.append((l, gt, dt, off, bb, boff))
+            off += bb * self.n_expert
+        self.total = off
+
+    def layout_text(self) -> bytes:
+        head = (f"# experts v5: layer gu_type d_type offset blob_bytes (n_expert {self.n_expert}, total {self.total})\n")
+        return (head + "".join(f"{l} {gt} {dt} {off} {bb}\n" for l, gt, dt, off, bb, _ in self.layout)).encode("utf-8")
+
+    def parts(self, pool, depth: int = 16):
+        from model_file import Stream
+        for l, _, _, _, bb, boff in self.layout:
+            if l not in self.layers:
+                yield (self.base_path, self.base_off + boff, bb * self.n_expert)
+                continue
+
+            def chunks(l=l):
+                jobs = (self.entries[l][s:s + self.GROUP] for s in range(0, self.n_expert, self.GROUP))
+                for b in bounded_imap(pool, _q8_0_expert_job, jobs, depth):
+                    if isinstance(b, str):
+                        raise S.ConvertError(f"layer {l}: {b}")
+                    yield b
+            yield Stream(bb * self.n_expert, chunks())
+
+    def repack_text(self) -> str:
+        return ("layers " + ", ".join(map(str, sorted(self.layers))) + ": rounded once to Q8_0 (type 8; gate, up and down)")
+
 
 
 # ------------------------------------------------------------------ every other language-model tensor

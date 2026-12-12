@@ -598,6 +598,71 @@ def splice_experts_mxfp8(a) -> None:
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
 
 
+def splice_experts_q8_0(a) -> None:
+    """--splice BASE --experts-q8-0 LAYERS --checkpoint DIR --out PACK: BASE (a qwen4exp pack) with routed experts
+    of LAYERS rounded once from DIR's BF16/FP8 weights to Q8_0 (type 8); every other section copied byte for byte."""
+    import multiprocessing
+    import checkpoint as C
+    import checkpoint_gemma4 as G4
+    src, out = Path(a.splice), Path(a.out)
+    if not src.is_file():
+        die(f"missing input: {src}")
+    if out.exists() and not a.force:
+        die(f"{out} exists (use --force to overwrite)")
+    base = ModelFile(str(src))
+    meta = json.loads(base.read("meta"))
+    if (meta.get("gguf_kv") or {}).get("general.architecture") != "qwen4exp":
+        die(f"{src} is no qwen4exp pack")
+    layers = G4.parse_layers(a.experts_q8_0)
+    if not layers:
+        die("--experts-q8-0 names no layer")
+    try:
+        ck = C.Checkpoint(a.checkpoint)
+        ex = C.ExpertsQ8_0(ck, layers, base_expert_layout(base.read("experts.layout").decode("utf-8")),
+                           (str(src), base.section("experts")[0]))
+    except S.ConvertError as e:
+        die(str(e))
+    meta.setdefault("checkpoint", {})["experts"] = {"format": "q8_0", "source": "weight (FP8/BF16)", "repack": ex.repack_text()}
+    if a.name:
+        meta["name"] = a.name
+    partial, w = S.stage_pack(out)
+    job = Job(w)
+    ok = False
+    try:
+        with multiprocessing.Pool(a.workers) as pool:
+            print("writing sections:", flush=True)
+            for sec in base.names():
+                if sec == "meta":
+                    continue
+                if sec == "experts":
+                    t0 = time.time()
+                    w.add_parts("experts", list(ex.parts(pool)), 16)
+                    if w.entries[-1][2] != ex.total:
+                        die(f"the experts section is {w.entries[-1][2]} bytes, its layout {ex.total}")
+                    job._report("experts", w.entries[-1][2], time.time() - t0)
+                elif sec == "experts.layout":
+                    job.bytes(sec, ex.layout_text())
+                else:
+                    off, size = base.section(sec)
+                    job.file(sec, src, off, size)
+                    if w.entries[-1][3] != base.sections[sec][2]:
+                        die(f"section {sec}: the copy's SHA-256 differs from {src}'s")
+        job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        w.close()
+        ok = True
+    except S.ConvertError as e:
+        die(str(e))
+    finally:
+        if not ok:
+            try:
+                w.f.close()
+            except OSError:
+                pass
+            partial.unlink(missing_ok=True)
+    S.publish_pack(partial, out, a.force)
+    print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")
+
+
 def splice_mtp(a) -> None:
     """--splice BASE --mtp --checkpoint DIR --out PACK: BASE (a qwen4exp --one-copy pack whose draft layer is its
     checkpoint's mtp.* tensors) with that layer converted again from DIR's mtp.* tensors: mtp/dense, mtp/experts and the
@@ -1900,6 +1965,7 @@ def main():
     ap.add_argument("--verify", metavar="PACK.basalt", help="read PACK back against its source --gguf and report; writes nothing")
     ap.add_argument("--dspark", metavar="FILE", help="deepseek41: the DSpark drafter GGUF, stored whole as dspark/gguf")
     ap.add_argument("--dfly", metavar="FILE", help="hy4flash: the DFly2 drafter's safetensors (model.dfly_layers.*), stored whole as dfly")
+    ap.add_argument("--experts-q8-0", metavar="LAYERS", help="with --splice PACK, --checkpoint DIR and --out: round routed experts of LAYERS to Q8_0 (type 8)")
     ap.add_argument("--experts-mxfp8", metavar="LAYERS",
                     help="the layers (e.g. 0,5,10-12) whose routed experts are MXFP8, rounded once from BF16: with a gemma4 "
                          "--checkpoint (the others NVFP4), or with --splice PACK, a qwen4exp BF16 --checkpoint DIR and --out "
@@ -2023,6 +2089,12 @@ def main():
                 or a.roll_back or a.dspark or a.dfly or a.gguf or a.sections_from:
             ap.error("--one-copy takes --splice and --out")
         splice_one_copy(a)
+        return
+    if a.splice and a.experts_q8_0:
+        if a.head_i8 or a.drafter or a.hc_fp8 or a.dense_i8 or a.one_copy or a.ple_q or not a.out or a.into \
+                or a.undo_dir or a.roll_back or a.dspark or a.dfly or a.gguf:
+            ap.error("--splice with --experts-q8-0 takes --checkpoint and --out")
+        splice_experts_q8_0(a)
         return
     if a.splice and a.experts_mxfp8:
         if a.head_i8 or a.drafter or a.hc_fp8 or a.dense_i8 or a.one_copy or a.ple_q or not a.out or a.into \
