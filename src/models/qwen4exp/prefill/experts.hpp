@@ -28,6 +28,7 @@ struct Prefill::Run::Chunk::Experts {
     bool fused();
     bool fp4_fused();
     bool mx8_flat();
+    bool q8_flat();
     bool finish();
     void wait_issued(size_t k) { chunk.wait_issued(k); }
     void give_back(size_t upto) { chunk.give_back(upto); }
@@ -110,6 +111,8 @@ struct Prefill::Run::Chunk::Experts {
     // (expert_mx8.cpp); the streamed walk's layers grouped on the GPU with no host sync, like the flat NVFP4 path
     const bool mx8_l = mmq_plan().mx8_any && mmq_plan().mx8[(size_t) l];
     const bool mx8_flat_l = mx8_l && stream_all && !ppc && fused::built();
+    const bool q8_l = mmq_plan().q8_any && mmq_plan().q8[(size_t) l];
+    const bool q8_flat_l = q8_l && stream_all && !ppc && fused::built();
     bool peer_now = false;                // multi-GPU: the peer computed rows of this layer (MMQ path only)
     // CPU share: this layer's CPU experts (rows [T * K - rows_cpu, T * K) of Dm) run on a thread that
     // reads on_cpu, so the future (which waits for the thread) is declared after it
@@ -133,10 +136,12 @@ struct Prefill::Run::Chunk::Experts::Group {
     bool stage_one(size_t j);
     void fp4_flush();
     void mx8_flush();
+    void q8_flush();
     void flush();
     bool compute(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp4(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mx8(size_t j, const uint8_t* blob_dev, int slot);
+    bool compute_q8(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_mmq(size_t j, const uint8_t* blob_dev, int slot);
     bool compute_fp16(size_t j, const uint8_t* blob_dev, int slot);
     const uint8_t* resident_blob(size_t j);
@@ -205,6 +210,7 @@ struct Prefill::Run::Chunk::Experts::Group {
     decltype(Experts::mmq_ut)& mmq_ut = experts.mmq_ut;
     decltype(Experts::fp4_l)& fp4_l = experts.fp4_l;
     decltype(Experts::mx8_l)& mx8_l = experts.mx8_l;
+    decltype(Experts::q8_l)& q8_l = experts.q8_l;
     decltype(Experts::fused_nat)& fused_nat = experts.fused_nat;
     decltype(Experts::fused_l)& fused_l = experts.fused_l;
     decltype(Experts::peer_now)& peer_now = experts.peer_now;
@@ -237,12 +243,13 @@ struct Prefill::Run::Chunk::Experts::Group {
     // wait and a record per expert would put a GPU bubble each on the compute stream.  The same bytes into the same group slots.  A ring
     // entry the routing skipped inside an open group first gathers what the group holds so far
     // (`flush`), so no more than a group's entries are ever held back from the issuer.
-    const bool group_gather = stream_all && use_mmq && lay.native &&
+    const bool any_streamed = stream_all && (seq_start[(size_t) l] < seq_start[(size_t) l + 1]);
+    const bool group_gather = any_streamed && use_mmq && lay.native &&
                               MMQ_GROUP <= mmq::kGatherGroupMax;
     // The staged and resident walk's MMQ groups read their experts in place, through a table of matrix pointers
     // (mmq::point_group), where no product reads a byte past a matrix's last row; a slot of the staging ring is given
     // back after the group's down product.
-    const bool in_place = use_mmq && !fp4_l && !stream_all && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
+    const bool in_place = use_mmq && !fp4_l && !any_streamed && lay.native && MMQ_GROUP <= mmq::kGatherGroupMax &&
                           mmq::read_past_bytes(mmq_gt, N) == 0 && mmq::read_past_bytes(mmq_ut, N) == 0 &&
                           mmq::read_past_bytes(mmq_dt, FF) == 0;
     mmq::GatherGroup gg;

@@ -86,7 +86,7 @@ bool Prefill::set_peer(core::PeerExperts* peer, std::string& err) {
     // through host staging (cudaMemcpyPeerAsync) and the streamed ring stays off.
     if (!mmq_plan().any) {
         m.pp.reset();
-        if (mmq_plan().mx8_any) return true;   // MXFP8 runs on CUDA0, reading peer/RAM blobs via staging
+        if (mmq_plan().mx8_any || mmq_plan().q8_any) return true;   // MXFP8 runs on CUDA0, reading peer/RAM blobs via staging
         err = "prefill peer: needs the MMQ prompt path";
         return false;
     }

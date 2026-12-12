@@ -29,10 +29,14 @@
 
 namespace basalt::core {
 
-int Verifier::tile_type(int64_t l) const {
+int Verifier::tile_type(int64_t l, int pairs) const {
     // NVFP4: CUDA0's groups run on the tiles whichever tier the window's other experts sit in (the CPU share runs the q8_1
     // dot on its own rows). Beside a peer card or a layer split's stage, CUDA0 keeps the tiles for the all-resident graph.
     const int t = tile_format(l);
+    if (t == 8 && pairs >= 0) {
+        static const int min_pairs = basalt::core::exp_flag("q8_tile_min", 384);
+        if (pairs < min_pairs) return 0;
+    }
     const bool alone = peer_ == nullptr && xpeers_.empty() && lb_ == 0 && (le_ < 0 || le_ == g_->n_layers);
     return t == 40 && !(ar_on() || alone) ? 0 : t;
 }
@@ -46,6 +50,7 @@ int Verifier::tile_format(int64_t l) const {
     const basalt::kernels::NativeExpertLayout L = basalt::kernels::native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type);
     if (f.gu_type == 40 && L.bytes == basalt::kernels::moe::tail_offset(2048, 512) + 16) return 40;
     if (f.gu_type == 46 && L.bytes == lay.blob_bytes(l)) return 46;
+    if (f.gu_type == 8 && L.bytes == lay.blob_bytes(l) && basalt::core::exp_flag("q8_dec_tile", 1) != 0) return 8;
     return 0;
 }
 using namespace verify_detail;

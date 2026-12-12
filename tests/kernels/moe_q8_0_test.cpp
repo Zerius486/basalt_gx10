@@ -1,6 +1,7 @@
 // tests/kernels/moe_q8_0_test.cpp - parity and microbench for prefill::q8_moe on Blackwell SM121.
 #include "basalt/prefill/moe_q8_0.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -199,10 +200,47 @@ bool check_parity(int n, const std::vector<int>& counts, int N, int FF) {
     const double rel_o = std::sqrt(err2_o / std::max(ref2_o, 1e-12));
     std::printf("parity [n=%d N=%d FF=%d pairs=%d]: h_rel=%.3e out_rel=%.3e\n", n, N, FF, pairs, rel_h, rel_o);
 
+    // Check fused dst_q8 + BF16 down (128x128 and 64x64)
+    auto check_fused = [&](bool down64) {
+        void* da_hf = nullptr;
+        uint16_t* dout16 = nullptr;
+        cudaMalloc(&da_hf, q8m::act_bytes(pairs, FF));
+        cudaMalloc(&dout16, (size_t) pairs * N * 2);
+        cudaMemset(dout16, 0, (size_t) pairs * N * 2);
+
+        q8m::Product guf{};
+        guf.blobs = dblobs; guf.w_rows = 2 * FF; guf.w_cols = N; guf.n = n;
+        guf.act = da_x; guf.act_rows = rows; guf.bounds = db; guf.blk_off = dblk; guf.blocks = blocks;
+        guf.ids = dids; guf.dst_q8 = da_hf; guf.dst_q8_rows = pairs; guf.ld_dst = FF; guf.swiglu = true;
+        q8m::run(guf, nullptr);
+
+        q8m::Product dnf{};
+        dnf.blobs = dblobs; dnf.w_off = gu_bytes; dnf.w_rows = N; dnf.w_cols = FF; dnf.n = n;
+        dnf.act = da_hf; dnf.act_rows = pairs; dnf.bounds = db; dnf.blk_off = dblk; dnf.blocks = blocks;
+        dnf.dst_ids = ddst; dnf.dst_bf16 = dout16; dnf.down64 = down64; dnf.ld_dst = N; dnf.swiglu = false;
+        q8m::run(dnf, nullptr);
+        cudaDeviceSynchronize();
+
+        std::vector<uint16_t> got16((size_t) pairs * N);
+        cudaMemcpy(got16.data(), dout16, got16.size() * 2, cudaMemcpyDeviceToHost);
+        double e2 = 0, r2 = 0;
+        for (size_t i = 0; i < ref_out.size(); ++i) {
+            const float gf = __bfloat162float(*reinterpret_cast<const __nv_bfloat16*>(&got16[i]));
+            const double d = (double) gf - (double) ref_out[i];
+            e2 += d * d; r2 += (double) ref_out[i] * (double) ref_out[i];
+        }
+        const double rel16 = std::sqrt(e2 / std::max(r2, 1e-12));
+        std::printf("  fused+bf16 (%s) [n=%d N=%d FF=%d]: out_rel=%.3e\n",
+                    down64 ? "64x64" : "128x128", n, N, FF, rel16);
+        cudaFree(da_hf); cudaFree(dout16);
+        return rel16 < 5e-3;
+    };
+    const bool ok_fused = check_fused(false) && check_fused(true);
+
     cudaFree(dx); cudaFree(dh); cudaFree(dout); cudaFree(dw);
     cudaFree(da_x); cudaFree(da_h); cudaFree(db); cudaFree(dblk);
     cudaFree(dids); cudaFree(ddst); cudaFree(dblobs);
-    return rel_h < 5e-4 && rel_o < 5e-4;
+    return rel_h < 5e-4 && rel_o < 5e-4 && ok_fused;
 }
 
 }  // namespace
@@ -270,15 +308,38 @@ int main() {
         float ms; cudaEventElapsedTime(&ms, a, b); ms /= 10.0f;
         std::printf("%-14s: %7.1f us (%5.1f TOP/s)\n", label, ms * 1e3, ops / (ms * 1e9));
     };
+    uint16_t* dout16 = nullptr;
+    cudaMalloc(&dout16, (size_t) pairs * N * 2);
+    q8m::Product gu_q8 = gu;
+    gu_q8.dst = nullptr; gu_q8.dst_q8 = da_h; gu_q8.dst_q8_rows = pairs;
+    q8m::Product dn128 = dn;
+    dn128.dst = nullptr; dn128.dst_bf16 = dout16; dn128.down64 = false;
+    q8m::Product dn64 = dn128;
+    dn64.down64 = true;
+
     meas("quant_x", 0.0, [&]{ q8m::quantize_tokens(dx, rows, N, N, da_x, nullptr); });
     meas("gu+swiglu", 2.0 * pairs * (2 * FF) * N, [&]{ q8m::run(gu, nullptr); });
+    meas("gu+swi+q8", 2.0 * pairs * (2 * FF) * N, [&]{ q8m::run(gu_q8, nullptr); });
     meas("quant_h", 0.0, [&]{ q8m::quantize_range(dh, FF, FF, da_h, pairs, db, db + n, pairs, nullptr); });
-    meas("down", 2.0 * pairs * N * FF, [&]{ q8m::run(dn, nullptr); });
-    meas("half_layer", 2.0 * pairs * (3 * FF) * N, [&]{
+    meas("down_f32", 2.0 * pairs * N * FF, [&]{ q8m::run(dn, nullptr); });
+    meas("down_bf16_128", 2.0 * pairs * N * FF, [&]{ q8m::run(dn128, nullptr); });
+    meas("down_bf16_64", 2.0 * pairs * N * FF, [&]{ q8m::run(dn64, nullptr); });
+    meas("half_v1", 2.0 * pairs * (3 * FF) * N, [&]{
         q8m::quantize_tokens(dx, rows, N, N, da_x, nullptr);
         q8m::run(gu, nullptr);
         q8m::quantize_range(dh, FF, FF, da_h, pairs, db, db + n, pairs, nullptr);
         q8m::run(dn, nullptr);
     });
+    meas("half_v2_128", 2.0 * pairs * (3 * FF) * N, [&]{
+        q8m::quantize_tokens(dx, rows, N, N, da_x, nullptr);
+        q8m::run(gu_q8, nullptr);
+        q8m::run(dn128, nullptr);
+    });
+    meas("half_v2_64", 2.0 * pairs * (3 * FF) * N, [&]{
+        q8m::quantize_tokens(dx, rows, N, N, da_x, nullptr);
+        q8m::run(gu_q8, nullptr);
+        q8m::run(dn64, nullptr);
+    });
+    cudaFree(dout16);
     return 0;
 }

@@ -201,7 +201,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
         // tail's combine kernel (PDL2) or the tensor-core experts' last kernel (down, or the window's combine)
-        const bool after_tiles = l > v_.lb_ && !dm && v_.ar_on() && v_.tile_layer(l - 1) && !cvec().covers(l - 1);
+        const bool after_tiles = l > v_.lb_ && !dm && v_.ar_on() && (v_.ar_on() && v_.tile_type(l - 1, n * (int) K) != 0) && !cvec().covers(l - 1);
         const bool after_kernel = pdl && (dm || after_tiles) && dec_hc && l > v_.lb_ && !(l == 1 && ple_on);
         PdlScope ps(pdl, !after_kernel);
         if (dec_hc) {
@@ -302,7 +302,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     glue_on = false;
     if (pk_ring && v_.dm_->ptab0 != nullptr && dec_hc && router_hc && hc_fused_q8_rows_ok() && n <= kVerifySegMaxT) {   // (the read's published counts are one tile's)
         const auto& f = basalt::kernels::cpu::expert_layout().fmt[(size_t) l];
-        glue_on = v_.dm_->vram < 0 && v_.tile_type(l) == 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
+        glue_on = v_.dm_->vram < 0 && v_.tile_type(l, n * (int) K) == 0 && dec_moe_glue_ok(native_expert_layout(f.gu_type, f.d_type, f.n_embd, f.n_ff, 0.0f, f.up_type));
         if (!glue_on && f.gu_act != basalt::kernels::cpu::kNativeActF32)   // float-row layers have no glue by design
             note_fallback("glue off for the layer's experts", f.gu_type, f.d_type);
     }
@@ -448,7 +448,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             }
             cudaEventRecord(v_.ev_ring_join_, v_.ring_hi_);
             ra.mode = 1;
-            if (v_.tile_type(l) != 0) ra.xq = nullptr;   // tile layers read mixed_ directly; skip unused q8_1 rows
+            if (v_.tile_type(l, n * (int) K) != 0) ra.xq = nullptr;   // tile layers read mixed_ directly; skip unused q8_1 rows
         }
         if (!glue_on) dec_moe_route(ra, cs);
     } else if (route_planned) {
@@ -499,7 +499,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     }
     // dm: the route kernel wrote nat_xq_ (q8_1 rows); a float-row layer's grouped call and a tile layer's gate/up read
     // mixed_, which stays live until post
-    if (dm || v_.tile_type(l) != 0) {}
+    if (dm || v_.tile_type(l, n * (int) K) != 0) {}
     else if (basalt::kernels::cpu::expert_layout().native)
         native_expert_act_rows(basalt::kernels::cpu::expert_layout().fmt[(size_t) l], xm, n, v_.nat_xq_, cs);
     else

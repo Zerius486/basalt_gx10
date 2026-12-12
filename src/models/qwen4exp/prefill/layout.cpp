@@ -23,6 +23,8 @@
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
 #include "basalt/prefill/moe_mxfp8.hpp"
+#include "basalt/prefill/moe_q8_0.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
@@ -185,6 +187,14 @@ const MmqPlan& mmq_plan() {
                 p.mx8_any = true;
                 continue;
             }
+            if (lay.native && gt == 8 && ut == 8 && dt == 8 && lay.fmt[(size_t) l].n_embd == plan_n &&
+                lay.fmt[(size_t) l].n_ff == plan_ff && (plan_n % 128 == 0) && (plan_ff % 128 == 0) &&
+                basalt::core::exp_flag("q8_moe", 1) != 0) {
+                if (p.q8.empty()) p.q8.assign(p.layer.size(), 0);
+                p.q8[(size_t) l] = 1;
+                p.q8_any = true;
+                continue;
+            }
             if (!on) {   // no MMQ build: the FP16 path
                 p.fallback = true;
                 continue;
@@ -322,10 +332,31 @@ Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T) {
     p.grp = gu;
     return p;
 }
+MoeBufs q8_bufs(size_t T, int64_t n_expert) {
+    const size_t hq = al256(q8_moe::act_bytes((int64_t) (T * K), FF)) + al256(q8_moe::kTableMax * sizeof(unsigned long long)) +
+                      al256((q8_moe::kTableMax + 1) * sizeof(int32_t));
+    return {(fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4, T * K * FF,
+            al256(q8_moe::act_bytes((int64_t) T, N)), hq};
+}
+Q8Ptrs q8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T) {
+    Q8Ptrs p;
+    p.xa = xq;
+    p.hf = h;
+    p.ha = hq;
+    uint8_t* t = (uint8_t*) hq + al256(q8_moe::act_bytes(T * K, FF));
+    p.blobs = (unsigned long long*) t;
+    p.blk_off = (int32_t*) (t + al256(q8_moe::kTableMax * sizeof(unsigned long long)));
+    p.grp = gu;
+    return p;
+}
 MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     MoeBufs b = moe_bufs_mmq(T, n_expert, fused, fp4_fused);
     if (mmq_plan().mx8_any) {
         const MoeBufs x = mx8_bufs(T, n_expert);
+        b = {std::max(b.gu, x.gu), std::max(b.h, x.h), std::max(b.xq, x.xq), std::max(b.hq, x.hq)};
+    }
+    if (mmq_plan().q8_any) {
+        const MoeBufs x = q8_bufs(T, n_expert);
         b = {std::max(b.gu, x.gu), std::max(b.h, x.h), std::max(b.xq, x.xq), std::max(b.hq, x.hq)};
     }
     return b;
@@ -369,7 +400,7 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused, bool fp4_fused) {
     if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
     a.take<float>(dm_floats(T, fp4_fused), ok); a.take<uint16_t>(T * SFF, ok);
     a.take<uint16_t>(T * SFF, ok); a.take<uint16_t>(T * N, ok); a.take<float>(T, ok);
-    if (mp.any || mp.mx8_any) {
+    if (mp.any || mp.mx8_any || mp.q8_any) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
         a.take<uint8_t>(mb.hq, ok);
@@ -476,7 +507,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.Dm = c.take<float>(dm_floats(T, fp4_fz), ok);
         m.sgate = c.take<uint16_t>(T * SFF, ok); m.sup = c.take<uint16_t>(T * SFF, ok);
         m.shared = c.take<uint16_t>(T * N, ok); m.sg = c.take<float>(T, ok);
-        if (mp.any || mp.mx8_any) {
+        if (mp.any || mp.mx8_any || mp.q8_any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
             m.H = c.take<float>(mb.h, ok);
             m.Hq = c.take<uint8_t>(mb.hq, ok);
@@ -484,7 +515,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         if (base == nullptr) ok = false;
     }
     for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(2 * FF * N, ok); m.dq_d[i] = o.take<uint16_t>(N * FF, ok); }
-    if (mmq_plan().any || mmq_plan().mx8_any) {
+    if (mmq_plan().any || mmq_plan().mx8_any || mmq_plan().q8_any) {
         const MmqPlan& mp = mmq_plan();
         m.ids_identity = o.take<int32_t>(T * K, ok);
         m.bounds_dev = o.take<int32_t>((size_t) (2 * (m.g->n_expert + m.g->n_expert / MMQ_GROUP + 2)), ok);
@@ -579,7 +610,7 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)),
                                        hc_set_bytes(T, g.hc_bf16, moe_set_bytes(T, g.n_expert, fused_layout(T, true), fp4_fused_layout(T, true)))}), ok);
     for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(2 * FF * N, ok); o.take<uint16_t>(N * FF, ok); }
-    if (mmq_plan().any || mmq_plan().mx8_any) {
+    if (mmq_plan().any || mmq_plan().mx8_any || mmq_plan().q8_any) {
         const MmqPlan& mp = mmq_plan();
         o.take<int32_t>(T * K, ok);
         o.take<int32_t>((size_t) (2 * (g.n_expert + g.n_expert / MMQ_GROUP + 2)), ok);

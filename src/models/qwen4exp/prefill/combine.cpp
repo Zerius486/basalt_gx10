@@ -1,4 +1,5 @@
 #include "experts.hpp"
+#include "basalt/core/diag.hpp"
 #include "basalt/models/qwen4exp/prefill/prefill.hpp"
 #include "basalt/models/qwen4exp/decode/mtp.hpp"
 #include "basalt/core/peer_experts.hpp"
@@ -26,7 +27,8 @@ bool Prefill::Run::Chunk::Experts::finish() {
     }
     if (peer_now && !ppc->share->join(m.cs, err)) return false;   // multi-GPU: the peer's rows are in Dm
     if (!(l == 0 && ple_on)) copy_ahead(l + 1);   // layer 1's upload of its PLE rows goes first
-    if (fp4_fused_l && fp4::tma_fits((int) N, (int) FF)) {
+    static const bool q8_dm16 = basalt::core::exp_flag("q8_dm16", 1) != 0;
+    if ((fp4_fused_l && fp4::tma_fits((int) N, (int) FF)) || (q8_flat_l && !cpu_fut.valid() && !peer_now && q8_dm16)) {
         m.comb = HcCombine{reinterpret_cast<const uint16_t*>(m.Dm), m.slot_dev, m.w, m.shared, m.sg, (int) K};   // the layer's hc write sums it
     } else {
         moe_combine(m.Dm, m.slot_dev, m.w, m.shared, m.sg, m.bo, T, K, m.cs);

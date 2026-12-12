@@ -859,7 +859,7 @@ private:
     // the format of layer l's routed experts when this card runs them on tensor cores (kernels/moe_ffn.hpp's tiles, 2048 x
     // 512), 0 when it does not: NVFP4 (40) in the zero-doorbell graph; MXFP8 (46) in every window, the tiles being its
     // decode kernels (the device-planned tail's and the host-planned windows' groups too)
-    int tile_type(int64_t l) const;
+    int tile_type(int64_t l, int pairs = -1) const;
     int tile_format(int64_t l) const;   // the layer's tile format whatever the residency (tile_type's, before the all-resident gate)
     // the zero-doorbell graph's routed experts of layer l on the tiles
     bool tile_layer(int64_t l) const { return ar_on() && tile_type(l) != 0; }

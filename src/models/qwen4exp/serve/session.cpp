@@ -4,6 +4,7 @@
 #include "basalt/log.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "session.hpp"
+#include <algorithm>
 #include <utility>
 
 namespace basalt::models::qwen4exp::serve {
@@ -450,7 +451,25 @@ int Session::own_window(const float* chance, int n) const {
     const basalt::core::DraftCumAdapt& cum = solo_now() ? e_.solo_cum_ : cum_;
     // DMTP has already paid for both T1 and the parallel block. Keep more of
     // that block when the extra verification rows cost less than another round.
-    const float threshold = e_.dm_on ? 0.65f * cum.th() : cum.th();
+    // Context- & concurrency-aware dynamic cum_scale (default on unless explicit --exp cum_scale is set):
+    // aggressive (0.70) at low/medium KV load (<=24K), smoothly relaxing to 1.00 at high KV load (>=48K, e.g., 128K solo or c=8 p=8K).
+    static const bool explicit_cum = basalt::core::exp_flag("cum_scale", -1.0) > 0.0;
+    static const bool cum_dyn = !explicit_cum && (basalt::core::exp_flag("cum_dyn", 1) != 0);
+    static const float cum_lo = (float) basalt::core::exp_flag("cum_dyn_lo", 0.70);
+    static const float cum_hi = (float) basalt::core::exp_flag("cum_dyn_hi", 1.00);
+    static const int64_t ctx_lo = (int64_t) basalt::core::exp_flag("cum_dyn_ctx_lo", 24576);
+    static const int64_t ctx_hi = (int64_t) basalt::core::exp_flag("cum_dyn_ctx_hi", 49152);
+    float dyn_scale = 1.0f;
+    if (cum_dyn) {
+        const int64_t pos = solo_now() ? e_.solo_pos_ : pos0_;
+        const int running = std::max(1, e_.slots_running_);
+        const int64_t ctx_load = pos * (int64_t) running;
+        const float t = ctx_hi > ctx_lo
+                            ? std::clamp((float) (ctx_load - ctx_lo) / (float) (ctx_hi - ctx_lo), 0.0f, 1.0f)
+                            : (ctx_load >= ctx_hi ? 1.0f : 0.0f);
+        dyn_scale = cum_lo + (cum_hi - cum_lo) * t;
+    }
+    const float threshold = (e_.dm_on ? 0.65f * cum.th() : cum.th()) * dyn_scale;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;
     return T;
 }

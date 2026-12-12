@@ -9,6 +9,7 @@
 #include "basalt/kernels/pdl.hpp"
 #include "basalt/log.hpp"
 #include "kernels/cuda/expert_tma.cuh"
+#include "kernels/cuda/expert_tile_q8.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -71,11 +72,18 @@ constexpr int kWideDown = 1024;
 // MXFP8 (expert_tile.cuh's kernels; rows twice NVFP4's bytes): below kMxNarrow pairs 64 weight rows an item by 8 entries
 // over three stages (more items: a few experts' rows still fill the card), then 128 rows by 8, 128 rows by 16 over two
 // stages from kMxMid, and 64 rows by 32 from kMxWide, where most experts have more than 16 entries.
-constexpr int kMxNarrow = 24, kMxMid = 128, kMxWide = 1024;
-template<int K> using MxNarrow = xt::Cfg<xt::kMxfp8, K, 8, 64, 3>;
+constexpr int kMxNarrow = 128, kMxMid = 128, kMxWide = 1024;
+template<int K> using MxNarrow = xt::Cfg<xt::kMxfp8, K, 8, 32, 4>;
 template<int K> using MxSmall = xt::Cfg<xt::kMxfp8, K, 8, 128, 3>;
 template<int K> using MxMid = xt::Cfg<xt::kMxfp8, K, 16, 128, 2>;
 template<int K> using MxWide = xt::Cfg<xt::kMxfp8, K, 32, 64, 2>;
+
+// Q8_0 (expert_tile_q8.cuh): INT8 SM121 tensor cores, row-interleaved Q8_0 activations in xh / h.
+constexpr int kQ8Narrow = 128, kQ8Mid = 1024;
+template<int K> using Q8NarrowGu = xt_q8::Q8Cfg<K, 8, 64, 2>;
+template<int K> using Q8NarrowDn = xt_q8::Q8Cfg<K, 8, 64, 2>;
+template<int K> using Q8Mid      = xt_q8::Q8Cfg<K, 16, 64, 2>;
+template<int K> using Q8Wide     = xt_q8::Q8Cfg<K, 32, 64, 2>;
 
 // down_kernel's finish, never run here (fin is false): the pairs' rows are the call's output
 struct NoFinish {
@@ -97,6 +105,17 @@ xt::Plan plan_of(const TilePlan& p) {
 
 NativeExpertLayout layout_of(const Experts& e) {
     NativeExpertLayout L;
+    if (e.type == xt_q8::kQ8_0) {
+        L.gu_type = L.d_type = L.up_type = xt_q8::kQ8_0;
+        L.n_embd = e.hidden;
+        L.n_ff = e.ff;
+        L.gu_row = L.up_row = (size_t) e.hidden / 32 * 34;
+        L.d_row = (size_t) e.ff / 32 * 34;
+        L.up_off = (size_t) e.ff * L.gu_row;
+        L.down_off = 2 * L.up_off;
+        L.bytes = L.down_off + (size_t) e.hidden * L.d_row;
+        return L;
+    }
     const bool mx = e.type == xt::kMxfp8;
     L.gu_type = L.d_type = L.up_type = mx ? xt::kMxfp8 : xt::kNvfp4;
     L.n_embd = e.hidden;
@@ -128,6 +147,22 @@ void mx_gate_up_one(const Experts& e, const TilePlan& p, const uint16_t* xh, uin
     set_smem<C>((const void*) kern);
     const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS);
     launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xh, h);
+}
+
+template<class C>
+void q8_gate_up_one(const Experts& e, const TilePlan& p, const uint8_t* xq, uint8_t* hq, cudaStream_t s) {
+    auto* kern = xt_q8::gate_up_q8_kernel<kHidden, C>;
+    set_smem<C>((const void*) kern);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (2 * kFf / C::ROWS);
+    launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), xq, hq);
+}
+
+template<class C>
+void q8_down_one(const Experts& e, const TilePlan& p, const uint8_t* hq, float* y, cudaStream_t s) {
+    auto* kern = xt_q8::down_q8_kernel<kFf, C>;
+    set_smem<C>((const void*) kern);
+    const int items = xt::max_tiles(p.pairs, e.n_expert, C::TT) * (kHidden / C::ROWS);
+    launch_pdl(kern, dim3((unsigned) items), dim3(C::NT), (size_t) C::SMEM, s, plan_of(p), layout_of(e), hq, y);
 }
 
 template<class C>
@@ -168,8 +203,8 @@ void gate_up_one(const Experts& e, const TilePlan& p, const void* xh, uint16_t* 
 
 void check_shape(const Experts& e, const TilePlan& p, const char* what) {
     if (e.hidden != kHidden || e.ff != kFf || e.n_expert > xt::kMaxGroups || p.pairs > kPlanMaxPairs ||
-        (e.type != xt::kNvfp4 && e.type != xt::kMxfp8)) {
-        basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 %d x %d, "
+        (e.type != xt::kNvfp4 && e.type != xt::kMxfp8 && e.type != xt_q8::kQ8_0)) {
+        basalt::log::error("basalt", "%s: type %d, hidden %d, width %d, %d experts, %d pairs (built for NVFP4 / MXFP8 / Q8_0 %d x %d, "
                            "%d experts)", what, e.type, e.hidden, e.ff, e.n_expert, p.pairs, kHidden, kFf, xt::kMaxGroups);
         std::abort();
     }
@@ -181,6 +216,16 @@ void gate_up_tile(const Experts& e, const TilePlan& p, const float* x, int rows,
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe gate_up_tile");
     const cudaStream_t s = (cudaStream_t) stream;
+    if (e.type == xt_q8::kQ8_0) {
+        auto* xq = reinterpret_cast<uint8_t*>(xh);
+        auto* hq = reinterpret_cast<uint8_t*>(h);
+        launch_pdl(xt_q8::quant_x_q8_kernel<kHidden>, dim3((unsigned) rows), dim3(512), 0, s, x, rows, xq);
+        if (p.pairs < kQ8Narrow) q8_gate_up_one<Q8NarrowGu<kHidden>>(e, p, xq, hq, s);
+        else if (p.pairs < kQ8Mid) q8_gate_up_one<Q8Mid<kHidden>>(e, p, xq, hq, s);
+        else q8_gate_up_one<Q8Wide<kHidden>>(e, p, xq, hq, s);
+        check("moe gate_up_tile");
+        return;
+    }
     if (e.type == xt::kMxfp8) {
         const int words = rows * kHidden / 2;
         launch_pdl(rows_bf16_kernel, dim3((unsigned) ((words + 255) / 256)), dim3(256), 0, s, x, words,
@@ -216,6 +261,15 @@ void down_one(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, 
 void down_tile(const Experts& e, const TilePlan& p, const uint16_t* h, float* y, void* stream) {
     if (p.pairs <= 0) return;
     check_shape(e, p, "moe down_tile");
+    if (e.type == xt_q8::kQ8_0) {
+        const cudaStream_t s = (cudaStream_t) stream;
+        const auto* hq = reinterpret_cast<const uint8_t*>(h);
+        if (p.pairs < kQ8Narrow) q8_down_one<Q8NarrowDn<kFf>>(e, p, hq, y, s);
+        else if (p.pairs < kQ8Mid) q8_down_one<Q8Mid<kFf>>(e, p, hq, y, s);
+        else q8_down_one<Q8Wide<kFf>>(e, p, hq, y, s);
+        check("moe down_tile");
+        return;
+    }
     if (e.type == xt::kMxfp8) {
         const cudaStream_t s = (cudaStream_t) stream;
         if (p.pairs < kMxNarrow) mx_down_one<MxNarrow<kFf>>(e, p, h, y, s);

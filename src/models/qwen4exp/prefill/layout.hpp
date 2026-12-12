@@ -59,6 +59,9 @@ struct MmqPlan {
     // MXFP8 experts at N x FF (gate, up and down): the FP8 block-scaled tensor cores at every chunk size (expert_mx8.cpp)
     bool mx8_any = false;
     std::vector<char> mx8;                     // per layer
+    // Q8_0 experts at N x FF: Blackwell INT8 tensor cores (expert_q8.cpp)
+    bool q8_any = false;
+    std::vector<char> q8;                      // per layer
 };
 
 // A chunk shorter than this leaves most expert tiles nearly empty and the per-expert launches dominate: MMQ is faster.
@@ -96,6 +99,16 @@ struct Mx8Ptrs {
     void* grp;
 };
 Mx8Ptrs mx8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T);
+
+struct Q8Ptrs {
+    void* xa;
+    float* hf;
+    void* ha;
+    unsigned long long* blobs;
+    int32_t* blk_off;
+    void* grp;
+};
+Q8Ptrs q8_ptrs(void* xq, float* h, void* hq, void* gu, int64_t T);
 
 const MmqPlan& mmq_plan();
 float* grp_scales(uint8_t* grp_d);
