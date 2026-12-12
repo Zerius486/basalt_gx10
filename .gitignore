@@ -1,0 +1,17 @@
+build*/
+/bin/
+pack/
+logs/
+*.log
+*.nsys-rep
+*.ncu-rep
+__pycache__/
+.pytest_cache/
+*.pyc
+/.venv/
+/models/
+/packs/
+/mtp/
+/.ccache/
+/data/profiles/qwen4exp-dq6k.prof
+.DS_Store
