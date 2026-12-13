@@ -374,10 +374,11 @@ int run_encoder(const char* mmproj, const char* image) {
     if (!gpu.encode(patches, sz, out, tap)) { std::printf("encode: %s\n", gpu.last_error().c_str()); return 2; }
     std::vector<double> a(out.begin(), out.end()), r(ref_out.begin(), ref_out.end());
     verdict("final embeddings vs CPU", rel_l2(a, r), 1e-1);
+    const int proj = mp.hp().proj;
     double mn = 1;
     for (int t = 0; t < tokens; ++t) {
         double d = 0, na = 0, nb = 0;
-        for (int c = 0; c < 2560; ++c) { d += (double) out[(size_t) t * 2560 + c] * ref_out[(size_t) t * 2560 + c]; na += (double) out[(size_t) t * 2560 + c] * out[(size_t) t * 2560 + c]; nb += (double) ref_out[(size_t) t * 2560 + c] * ref_out[(size_t) t * 2560 + c]; }
+        for (int c = 0; c < proj; ++c) { d += (double) out[(size_t) t * proj + c] * ref_out[(size_t) t * proj + c]; na += (double) out[(size_t) t * proj + c] * out[(size_t) t * proj + c]; nb += (double) ref_out[(size_t) t * proj + c] * ref_out[(size_t) t * proj + c]; }
         mn = std::min(mn, d / std::sqrt(na * nb));
     }
     std::printf("  min row cosine %.5f\n", mn);

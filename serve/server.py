@@ -396,7 +396,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             if mode == "dynamic":
                 vision = EngineVision({**cfg["vision"], "media_cache": a.media_cache})
             else:
-                vision = Vision(cfg["vision"], log=cfg.get("log"), env=vision_env(env, mode), start=not multi)
+                vision = Vision({**cfg["vision"], "media_cache": a.media_cache}, log=cfg.get("log"),
+                                env=vision_env(env, mode), start=not multi)
         if a.lazy and not multi:
             print(tagged("model", "unloaded, the first request loads it"), flush=True)
         has_grammar = known is not None and "--grammar" in known

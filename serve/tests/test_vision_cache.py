@@ -436,5 +436,26 @@ class VisionCache(unittest.TestCase):
             shutil.rmtree(v.dir, ignore_errors=True)
 
 
+    def test_sidecar_media_cache_and_tmpdir(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.dict(os.environ, {"BASALT_VISION_TMPDIR": tmp}):
+                v = Vision({"vision_bin": "basalt-vision", "model": "m.basalt", "media_cache": True}, start=False)
+                try:
+                    self.assertEqual(v.dir.parent, Path(tmp))
+                    v._enc = lambda img, out: (out.write_bytes(SVE), "OK 7 2 2 5")[1]
+                    combined1, counts1 = v.encode(blobs(["cached-img"]))
+                    self.assertEqual(counts1, [7])
+                    self.assertEqual(Path(combined1).read_bytes(), SVE)
+                    # Corrupt the on-disk .sve; with media_cache=True, cached hit uses verified RAM bytes
+                    k = key("cached-img")
+                    (v.dir / f"{k}.sve").write_bytes(b"corrupted")
+                    combined2, counts2 = v.encode(blobs(["cached-img"]))
+                    self.assertEqual(counts2, [7])
+                    self.assertEqual(Path(combined2).read_bytes(), SVE)
+                finally:
+                    v.close()
+
+
 if __name__ == "__main__":
     unittest.main()

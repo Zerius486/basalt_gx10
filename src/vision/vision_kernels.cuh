@@ -20,6 +20,9 @@ void launch_rope_table(float* tab, int n, int gx, cudaStream_t s);
 /// y[t] = (x[t] - mean) / sqrt(var + eps) * w + b, as bf16; rows of `cols` (1152 or 1024).
 void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloat16* y, int n, int cols, float eps,
                       cudaStream_t s);
+/// Fused x[t] += g[t] + res_bias; then y[t] = bf16((x[t] - mean) / sqrt(var + eps) * ln_w + ln_b); rows of 1152.
+void launch_bias_residual_layernorm(float* x, const float* g, const float* res_bias, const float* ln_w,
+                                    const float* ln_b, __nv_bfloat16* y, int n, int cols, float eps, cudaStream_t s);
 /// g [n][3456] + bias, rotary on q and k, split into the fp16 head-major q, k, v.
 void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
                          cudaStream_t s);

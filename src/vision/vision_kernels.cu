@@ -1,6 +1,7 @@
 // src/vision/vision_kernels.cu - see vision_kernels.cuh.
 #include "vision_kernels.cuh"
 
+#include <algorithm>
 #include <cstdint>
 
 namespace basalt::vision {
@@ -96,22 +97,74 @@ __global__ void layernorm_k(float* x, const float* w, const float* b, __nv_bfloa
     }
 }
 
-// one block a token: the 16 x 2 x 36 rotary pairs of q and k, then v
-__global__ void qkv_epilogue_k(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n) {
-    const int t = blockIdx.x;
-    const float* r = g + (size_t) t * 3 * E;
-    for (int i = threadIdx.x; i < 2 * H * 36; i += blockDim.x) {
-        const int part = i / (H * 36), rem = i % (H * 36), hd = rem / 36, j = rem % 36;
-        const int base = part * E + hd * D;
-        const float a = r[base + j] + bias[base + j], b = r[base + j + 36] + bias[base + j + 36];
-        const float c = rope[((size_t) t * 36 + j) * 2], s = rope[((size_t) t * 36 + j) * 2 + 1];
-        __half* dst = (part == 0 ? q : k) + ((size_t) hd * n + t) * DP;
-        dst[j] = __float2half_rn(a * c - b * s);
-        dst[j + 36] = __float2half_rn(a * s + b * c);
+// Fused x[row][c] = x[row][c] + g[row][c] + res_bias[c]; y[row][c] = bf16(LN(x[row][c]))
+template <int W>
+__global__ void bias_residual_layernorm_k(float* __restrict__ x, const float* __restrict__ g,
+                                          const float* __restrict__ res_bias, const float* __restrict__ ln_w,
+                                          const float* __restrict__ ln_b, __nv_bfloat16* __restrict__ y,
+                                          int n, float eps) {
+    constexpr int V = W / 32;
+    const int row = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= n) return;
+    const size_t row_off = (size_t) row * W;
+    float* xr = x + row_off;
+    const float* gr = g + row_off;
+    __nv_bfloat16* yr = y + row_off;
+    float v[V], s = 0.f;
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        const int c = i * 32 + lane;
+        const float val = xr[c] + gr[c] + __ldg(res_bias + c);
+        xr[c] = val;
+        v[i] = val;
+        s += val;
     }
-    for (int i = threadIdx.x; i < H * D; i += blockDim.x) {
-        const int hd = i / D, d = i % D;
-        v[((size_t) hd * n + t) * DP + d] = __float2half_rn(r[2 * E + i] + bias[2 * E + i]);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    const float mean = s / W;
+    float q = 0.f;
+#pragma unroll
+    for (int i = 0; i < V; ++i) { const float d = v[i] - mean; q += d * d; }
+#pragma unroll
+    for (int o = 16; o; o >>= 1) q += __shfl_xor_sync(0xffffffffu, q, o);
+    const float inv = 1.0f / sqrtf(q / W + eps);
+#pragma unroll
+    for (int i = 0; i < V; ++i) {
+        const int c = i * 32 + lane;
+        yr[c] = __float2bfloat16_rn((v[i] - mean) * inv * __ldg(ln_w + c) + __ldg(ln_b + c));
+    }
+}
+
+// one block a token, 512 threads (16 warps, 1 warp per head): caches rope[t] in SMEM, avoids integer division
+__global__ void qkv_epilogue_k(const float* __restrict__ g, const float* __restrict__ bias,
+                               const float* __restrict__ rope, __half* __restrict__ q,
+                               __half* __restrict__ k, __half* __restrict__ v, int n) {
+    __shared__ float2 sRope[36];
+    if (threadIdx.x < 36) {
+        sRope[threadIdx.x] = *reinterpret_cast<const float2*>(&rope[(size_t) blockIdx.x * 72 + threadIdx.x * 2]);
+    }
+    __syncthreads();
+    const int t = blockIdx.x;
+    const int hd = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const float* r = g + (size_t) t * 3 * E;
+    for (int part = 0; part < 2; ++part) {
+        const int base = part * E + hd * D;
+        __half* dst = (part == 0 ? q : k) + ((size_t) hd * n + t) * DP;
+        for (int j = lane; j < 36; j += 32) {
+            const float a = r[base + j] + __ldg(bias + base + j);
+            const float b = r[base + j + 36] + __ldg(bias + base + j + 36);
+            const float2 cs = sRope[j];
+            dst[j] = __float2half_rn(a * cs.x - b * cs.y);
+            dst[j + 36] = __float2half_rn(a * cs.y + b * cs.x);
+        }
+    }
+    const int vbase = 2 * E + hd * D;
+    __half* vdst = v + ((size_t) hd * n + t) * DP;
+    for (int j = lane; j < 36; j += 32) {
+        const float2 rv = *reinterpret_cast<const float2*>(&r[vbase + j * 2]);
+        const float2 bv = *reinterpret_cast<const float2*>(&bias[vbase + j * 2]);
+        *reinterpret_cast<__half2*>(&vdst[j * 2]) = __floats2half2_rn(rv.x + bv.x, rv.y + bv.y);
     }
 }
 
@@ -121,20 +174,32 @@ __device__ __forceinline__ void mma16816(float* c, const uint32_t* a, uint32_t b
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+__device__ __forceinline__ void mma16816_f16(uint32_t* d, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};\n"
+                 : "+r"(d[0]), "+r"(d[1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
 __device__ __forceinline__ uint32_t pack_half2(float lo, float hi) {
     const __half2 h = __floats2half2_rn(lo, hi);
     return *reinterpret_cast<const uint32_t*>(&h);
 }
 
+__device__ __forceinline__ void cp_async16(void* smem_ptr, const void* gmem_ptr, int src_bytes) {
+    const uint32_t saddr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(saddr), "l"(gmem_ptr), "r"(src_bytes));
+}
+
 // Flash attention, one head and 64 queries a block (4 warps, 16 query rows each), the queries [q_begin, q_end) over all n
-// keys.  QK^T over the HDP (zero-padded) columns in HDP / 16 k-steps; P.V over the HD real columns in HD / 8 n-tiles.
+// keys.  SMEM aliases sQ and sK (22 KiB static SMEM for HD=72), cp.async overlaps sK/sV loads, ldmatrix.x4 loads tiles,
+// and mma.f16.f16.f16.f16 doubles SM121 Tensor Core rate while keeping outer P@V and softmax accumulation in FP32.
 template <int HD, int HDP>
-__global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
+__global__ void __launch_bounds__(128, 4) attention_k(const __half* __restrict__ Q, const __half* __restrict__ K,
                                                     const __half* __restrict__ V, __nv_bfloat16* __restrict__ O, int n,
                                                     int q_begin, int q_end, float scale_log2) {
     constexpr int DS = HDP + 8;              // shared-memory row stride (halves), conflict-free
     constexpr int KS = HDP / 16, NT = HD / 8, CH = HDP / 8, OW = H * HD;
-    __shared__ __align__(16) __half sQ[BQ * DS], sK[BK * DS], sV[BK * DS];
+    __shared__ __align__(16) __half sQK[BQ * DS], sV[BK * DS];
     const int h = blockIdx.y, q0 = q_begin + blockIdx.x * BQ, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int gq = lane >> 2, tg = lane & 3;
     const __half* Qh = Q + (size_t) h * n * HDP;
@@ -143,18 +208,27 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
     const uint4 zero4 = make_uint4(0, 0, 0, 0);
     for (int i = tid; i < BQ * CH; i += 128) {
         const int r = i / CH, c = i % CH;
-        *reinterpret_cast<uint4*>(&sQ[r * DS + c * 8]) =
+        *reinterpret_cast<uint4*>(&sQK[r * DS + c * 8]) =
             q0 + r < q_end ? *reinterpret_cast<const uint4*>(Qh + (size_t) (q0 + r) * HDP + c * 8) : zero4;
     }
     __syncthreads();
     uint32_t qa[KS][4];
-    const int r0 = warp * 16 + gq;
 #pragma unroll
     for (int kk = 0; kk < KS; ++kk) {
-        qa[kk][0] = *reinterpret_cast<const uint32_t*>(&sQ[r0 * DS + kk * 16 + tg * 2]);
-        qa[kk][1] = *reinterpret_cast<const uint32_t*>(&sQ[(r0 + 8) * DS + kk * 16 + tg * 2]);
-        qa[kk][2] = *reinterpret_cast<const uint32_t*>(&sQ[r0 * DS + kk * 16 + tg * 2 + 8]);
-        qa[kk][3] = *reinterpret_cast<const uint32_t*>(&sQ[(r0 + 8) * DS + kk * 16 + tg * 2 + 8]);
+        const uint32_t qaddr = (uint32_t) __cvta_generic_to_shared(&sQK[(warp * 16 + (lane & 15)) * DS + kk * 16 + ((lane >> 4) * 8)]);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                     : "=r"(qa[kk][0]), "=r"(qa[kk][1]), "=r"(qa[kk][2]), "=r"(qa[kk][3]) : "r"(qaddr));
+    }
+    __syncthreads();
+    if (n > 0) {
+        for (int i = tid; i < BK * CH; i += 128) {
+            const int r = i / CH, c = i % CH;
+            const bool ok = r < n;
+            cp_async16(&sQK[r * DS + c * 8], ok ? (Kh + (size_t) r * HDP + c * 8) : Kh, ok ? 16 : 0);
+        }
+        asm volatile("cp.async.commit_group;\n");
+        asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
     }
     float o[NT][4];
 #pragma unroll
@@ -162,24 +236,27 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
     float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
 
     for (int k0 = 0; k0 < n; k0 += BK) {
-        __syncthreads();
         for (int i = tid; i < BK * CH; i += 128) {
             const int r = i / CH, c = i % CH;
             const bool ok = k0 + r < n;
-            *reinterpret_cast<uint4*>(&sK[r * DS + c * 8]) = ok ? *reinterpret_cast<const uint4*>(Kh + (size_t) (k0 + r) * HDP + c * 8) : zero4;
-            *reinterpret_cast<uint4*>(&sV[r * DS + c * 8]) = ok ? *reinterpret_cast<const uint4*>(Vh + (size_t) (k0 + r) * HDP + c * 8) : zero4;
+            cp_async16(&sV[r * DS + c * 8], ok ? (Vh + (size_t) (k0 + r) * HDP + c * 8) : Vh, ok ? 16 : 0);
         }
-        __syncthreads();
+        asm volatile("cp.async.commit_group;\n");
+
         float s[8][4];
 #pragma unroll
         for (int i = 0; i < 8; ++i) s[i][0] = s[i][1] = s[i][2] = s[i][3] = 0.f;
 #pragma unroll
         for (int kk = 0; kk < KS; ++kk)
 #pragma unroll
-            for (int nt = 0; nt < 8; ++nt) {
-                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&sK[(nt * 8 + gq) * DS + kk * 16 + tg * 2]);
-                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&sK[(nt * 8 + gq) * DS + kk * 16 + tg * 2 + 8]);
-                mma16816(s[nt], qa[kk], b0, b1);
+            for (int nt2 = 0; nt2 < 4; ++nt2) {
+                const uint32_t kaddr = (uint32_t) __cvta_generic_to_shared(
+                    &sQK[((nt2 * 2 + (lane >> 4)) * 8 + (lane & 7)) * DS + kk * 16 + (((lane >> 3) & 1) * 8)]);
+                uint32_t b0, b1, b2, b3;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(kaddr));
+                mma16816(s[2 * nt2], qa[kk], b0, b1);
+                mma16816(s[2 * nt2 + 1], qa[kk], b2, b3);
             }
         float mx0 = -INFINITY, mx1 = -INFINITY;
 #pragma unroll
@@ -216,20 +293,59 @@ __global__ void __launch_bounds__(128) attention_k(const __half* __restrict__ Q,
             o[dt][0] *= al0; o[dt][1] *= al0;
             o[dt][2] *= al1; o[dt][3] *= al1;
         }
+        uint32_t sp[4][4];
 #pragma unroll
         for (int kt = 0; kt < 4; ++kt) {
-            uint32_t a[4];
-            a[0] = pack_half2(s[2 * kt][0], s[2 * kt][1]);
-            a[1] = pack_half2(s[2 * kt][2], s[2 * kt][3]);
-            a[2] = pack_half2(s[2 * kt + 1][0], s[2 * kt + 1][1]);
-            a[3] = pack_half2(s[2 * kt + 1][2], s[2 * kt + 1][3]);
-#pragma unroll
-            for (int dt = 0; dt < NT; ++dt) {
-                uint32_t b0, b1;
-                const uint32_t addr = (uint32_t) __cvta_generic_to_shared(&sV[(kt * 16 + (lane & 15)) * DS + dt * 8]);
-                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(b0), "=r"(b1) : "r"(addr));
-                mma16816(o[dt], a, b0, b1);
+            sp[kt][0] = pack_half2(s[2 * kt][0], s[2 * kt][1]);
+            sp[kt][1] = pack_half2(s[2 * kt][2], s[2 * kt][3]);
+            sp[kt][2] = pack_half2(s[2 * kt + 1][0], s[2 * kt + 1][1]);
+            sp[kt][3] = pack_half2(s[2 * kt + 1][2], s[2 * kt + 1][3]);
+        }
+        asm volatile("cp.async.wait_group 0;\n");
+        __syncthreads();
+        if (k0 + BK < n) {
+            for (int i = tid; i < BK * CH; i += 128) {
+                const int r = i / CH, c = i % CH;
+                const bool ok = k0 + BK + r < n;
+                cp_async16(&sQK[r * DS + c * 8], ok ? (Kh + (size_t) (k0 + BK + r) * HDP + c * 8) : Kh, ok ? 16 : 0);
             }
+            asm volatile("cp.async.commit_group;\n");
+        }
+        uint32_t pv[NT][2];
+#pragma unroll
+        for (int dt = 0; dt < NT; ++dt) pv[dt][0] = pv[dt][1] = 0u;
+#pragma unroll
+        for (int kt = 0; kt < 4; ++kt) {
+            const uint32_t* a = sp[kt];
+#pragma unroll
+            for (int dt2 = 0; dt2 < NT / 2; ++dt2) {
+                uint32_t b0, b1, b2, b3;
+                const uint32_t addr = (uint32_t) __cvta_generic_to_shared(
+                    &sV[(kt * 16 + (lane & 15)) * DS + (2 * dt2 + (lane >> 4)) * 8]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                             : "=r"(b0), "=r"(b1), "=r"(b2), "=r"(b3) : "r"(addr));
+                mma16816_f16(pv[2 * dt2], a, b0, b1);
+                mma16816_f16(pv[2 * dt2 + 1], a, b2, b3);
+            }
+            if constexpr ((NT & 1) != 0) {
+                uint32_t b0, b1;
+                const uint32_t addr = (uint32_t) __cvta_generic_to_shared(
+                    &sV[(kt * 16 + (lane & 15)) * DS + (NT - 1) * 8]);
+                asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
+                             : "=r"(b0), "=r"(b1) : "r"(addr));
+                mma16816_f16(pv[NT - 1], a, b0, b1);
+            }
+        }
+#pragma unroll
+        for (int dt = 0; dt < NT; ++dt) {
+            const float2 f01 = __half22float2(*reinterpret_cast<const __half2*>(&pv[dt][0]));
+            const float2 f23 = __half22float2(*reinterpret_cast<const __half2*>(&pv[dt][1]));
+            o[dt][0] += f01.x; o[dt][1] += f01.y;
+            o[dt][2] += f23.x; o[dt][3] += f23.y;
+        }
+        if (k0 + BK < n) {
+            asm volatile("cp.async.wait_group 0;\n");
+            __syncthreads();
         }
     }
 #pragma unroll
@@ -251,13 +367,59 @@ __global__ void bias_residual_k(float* x, const float* g, const float* bias, siz
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) x[i] += g[i] + bias[i % cols];
 }
+__global__ void bias_residual_vec4_k(float* __restrict__ x, const float* __restrict__ g,
+                                     const float* __restrict__ bias, int n, int cols4) {
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c4 >= cols4) return;
+    const float4 b = __ldg(reinterpret_cast<const float4*>(bias) + c4);
+    for (int r = blockIdx.y; r < n; r += gridDim.y) {
+        const size_t idx = (size_t) r * cols4 + c4;
+        float4 xv = reinterpret_cast<float4*>(x)[idx];
+        const float4 gv = reinterpret_cast<const float4*>(g)[idx];
+        xv.x += gv.x + b.x;
+        xv.y += gv.y + b.y;
+        xv.z += gv.z + b.z;
+        xv.w += gv.w + b.w;
+        reinterpret_cast<float4*>(x)[idx] = xv;
+    }
+}
 __global__ void bias_gelu_k(const float* g, const float* bias, __nv_bfloat16* y, size_t total, int cols) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) y[i] = __float2bfloat16_rn(gelu_tanh(g[i] + bias[i % cols]));
 }
+__global__ void bias_gelu_vec4_k(const float* __restrict__ g, const float* __restrict__ bias,
+                                 __nv_bfloat16* __restrict__ y, int n, int cols4) {
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c4 >= cols4) return;
+    const float4 b = __ldg(reinterpret_cast<const float4*>(bias) + c4);
+    for (int r = blockIdx.y; r < n; r += gridDim.y) {
+        const size_t idx = (size_t) r * cols4 + c4;
+        const float4 gv = reinterpret_cast<const float4*>(g)[idx];
+        __nv_bfloat162 o[2];
+        o[0] = __floats2bfloat162_rn(gelu_tanh(gv.x + b.x), gelu_tanh(gv.y + b.y));
+        o[1] = __floats2bfloat162_rn(gelu_tanh(gv.z + b.z), gelu_tanh(gv.w + b.w));
+        reinterpret_cast<uint2*>(y)[idx] = *reinterpret_cast<const uint2*>(o);
+    }
+}
 __global__ void bias_copy_k(const float* g, const float* bias, float* y, size_t total, int cols) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < total) y[i] = g[i] + bias[i % cols];
+}
+__global__ void bias_copy_vec4_k(const float* __restrict__ g, const float* __restrict__ bias,
+                                 float* __restrict__ y, int n, int cols4) {
+    const int c4 = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c4 >= cols4) return;
+    const float4 b = __ldg(reinterpret_cast<const float4*>(bias) + c4);
+    for (int r = blockIdx.y; r < n; r += gridDim.y) {
+        const size_t idx = (size_t) r * cols4 + c4;
+        const float4 gv = reinterpret_cast<const float4*>(g)[idx];
+        float4 out;
+        out.x = gv.x + b.x;
+        out.y = gv.y + b.y;
+        out.z = gv.z + b.z;
+        out.w = gv.w + b.w;
+        reinterpret_cast<float4*>(y)[idx] = out;
+    }
 }
 
 __device__ __forceinline__ float gelu_erf(float x) { return 0.5f * x * (1.0f + erff(x * 0.70710678118654752440f)); }
@@ -578,9 +740,14 @@ void launch_layernorm(const float* x, const float* w, const float* b, __nv_bfloa
     if (cols == 1024) layernorm_k<1024, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
     else layernorm_k<E, false><<<blocks(n, 4), 128, 0, s>>>(xm, w, b, y, n, eps);
 }
+void launch_bias_residual_layernorm(float* x, const float* g, const float* res_bias, const float* ln_w,
+                                    const float* ln_b, __nv_bfloat16* y, int n, int cols, float eps, cudaStream_t s) {
+    if (cols == 1024) bias_residual_layernorm_k<1024><<<blocks(n, 4), 128, 0, s>>>(x, g, res_bias, ln_w, ln_b, y, n, eps);
+    else bias_residual_layernorm_k<E><<<blocks(n, 4), 128, 0, s>>>(x, g, res_bias, ln_w, ln_b, y, n, eps);
+}
 void launch_qkv_epilogue(const float* g, const float* bias, const float* rope, __half* q, __half* k, __half* v, int n,
                          cudaStream_t s) {
-    qkv_epilogue_k<<<n, 256, 0, s>>>(g, bias, rope, q, k, v, n);
+    if (n > 0) qkv_epilogue_k<<<n, 512, 0, s>>>(g, bias, rope, q, k, v, n);
 }
 void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bfloat16* out, int n, int q_begin, int q_end,
                       int head_dim, float scale_log2, cudaStream_t s) {
@@ -589,13 +756,31 @@ void launch_attention(const __half* q, const __half* k, const __half* v, __nv_bf
     else attention_k<D, DP><<<grid, 128, 0, s>>>(q, k, v, out, n, q_begin, q_end, scale_log2);
 }
 void launch_bias_residual(float* x, const float* g, const float* bias, int n, int cols, cudaStream_t s) {
-    bias_residual_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(x, g, bias, (size_t) n * cols, cols);
+    if (n > 0 && (cols & 3) == 0) {
+        const int cols4 = cols >> 2;
+        const dim3 grid(blocks((size_t) cols4, 256), (unsigned) std::min(n, 65535));
+        bias_residual_vec4_k<<<grid, 256, 0, s>>>(x, g, bias, n, cols4);
+    } else {
+        bias_residual_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(x, g, bias, (size_t) n * cols, cols);
+    }
 }
 void launch_bias_gelu(const float* g, const float* bias, __nv_bfloat16* y, int n, int cols, cudaStream_t s) {
-    bias_gelu_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(g, bias, y, (size_t) n * cols, cols);
+    if (n > 0 && (cols & 3) == 0) {
+        const int cols4 = cols >> 2;
+        const dim3 grid(blocks((size_t) cols4, 256), (unsigned) std::min(n, 65535));
+        bias_gelu_vec4_k<<<grid, 256, 0, s>>>(g, bias, y, n, cols4);
+    } else {
+        bias_gelu_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(g, bias, y, (size_t) n * cols, cols);
+    }
 }
 void launch_bias_copy(const float* g, const float* bias, float* y, int n, int cols, cudaStream_t s) {
-    bias_copy_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(g, bias, y, (size_t) n * cols, cols);
+    if (n > 0 && (cols & 3) == 0) {
+        const int cols4 = cols >> 2;
+        const dim3 grid(blocks((size_t) cols4, 256), (unsigned) std::min(n, 65535));
+        bias_copy_vec4_k<<<grid, 256, 0, s>>>(g, bias, y, n, cols4);
+    } else {
+        bias_copy_k<<<blocks((size_t) n * cols, 256), 256, 0, s>>>(g, bias, y, (size_t) n * cols, cols);
+    }
 }
 
 void launch_embed_finish_interp(float* x, const float* bias, const float* pos_table, int n, int gx, int gy, int table_edge,

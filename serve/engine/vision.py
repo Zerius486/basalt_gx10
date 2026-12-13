@@ -161,6 +161,11 @@ def _vision_dir(exe=None) -> Path:
         directory = _labeled_dir()
         if directory is not None:
             return directory
+    base = os.environ.get("BASALT_VISION_TMPDIR", "").strip()
+    if base:
+        base_path = Path(base)
+        if base_path.is_dir() and os.access(base_path, os.W_OK):
+            return Path(tempfile.mkdtemp(prefix="basalt-vision-", dir=str(base_path)))
     return Path(tempfile.mkdtemp(prefix="basalt-vision-"))
 
 

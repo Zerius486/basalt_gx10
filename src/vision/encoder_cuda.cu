@@ -737,32 +737,54 @@ struct CudaEncoder::Impl {
         if (!hy4) launch_rope_table(rope, n, gx, stream);
         if (!host_tap("embed", x, (size_t) n * E, false)) return false;
         const float scale_log2 = (1.0f / sqrtf((float) D)) * 1.4426950408889634f;
-        for (int l = 0; l < layers; ++l) {
-            const Layer& y = L[l];
-            launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
-            if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
-            if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, stream);
-            else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream);
-            launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
-            if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
-            launch_bias_residual(x, g, y.bo, n, E, stream);
-            if (!host_tap("ffn_inp." + std::to_string(l), x, (size_t) n * E, false)) return false;
-            launch_layernorm(x, y.ln2w, y.ln2b, act, n, E, eps, stream);
-            if (!gemm_bf16(act, y.wup, g, n, F, E)) return false;
-            launch_bias_gelu(g, y.bup, act, n, F, stream);
-            if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
-            launch_bias_residual(x, g, y.bdown, n, E, stream);
-            if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * E, false)) return false;
+        if (!tap && !hy4) {
+            launch_layernorm(x, L[0].ln1w, L[0].ln1b, act, n, E, eps, stream);
+            for (int l = 0; l < layers; ++l) {
+                const Layer& y = L[l];
+                if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
+                launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream);
+                launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
+                if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
+                launch_bias_residual_layernorm(x, g, y.bo, y.ln2w, y.ln2b, act, n, E, eps, stream);
+                if (!gemm_bf16(act, y.wup, g, n, F, E)) return false;
+                launch_bias_gelu(g, y.bup, act, n, F, stream);
+                if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
+                const float* next_lnw = (l + 1 < layers) ? L[l + 1].ln1w : postw;
+                const float* next_lnb = (l + 1 < layers) ? L[l + 1].ln1b : postb;
+                launch_bias_residual_layernorm(x, g, y.bdown, next_lnw, next_lnb, act, n, E, eps, stream);
+            }
+            if (!gemm_bf16(act, wm0, g, m, 4 * E, 4 * E)) return false;
+            launch_bias_gelu(g, bm0, act, m, 4 * E, stream);
+            if (!gemm_bf16(act, wm2, g, m, proj, 4 * E)) return false;
+            launch_bias_copy(g, bm2, d_out, m, proj, stream);
+        } else {
+            for (int l = 0; l < layers; ++l) {
+                const Layer& y = L[l];
+                launch_layernorm(x, y.ln1w, y.ln1b, act, n, E, eps, stream);
+                if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
+                if (hy4) launch_qkv_plain(g, y.bqkv, qh, kh, vh, n, stream);
+                else launch_qkv_epilogue(g, y.bqkv, rope, qh, kh, vh, n, stream);
+                launch_attention(qh, kh, vh, act, n, 0, n, D, scale_log2, stream);
+                if (!gemm_bf16(act, y.wo, g, n, E, E)) return false;
+                launch_bias_residual(x, g, y.bo, n, E, stream);
+                if (!host_tap("ffn_inp." + std::to_string(l), x, (size_t) n * E, false)) return false;
+                launch_layernorm(x, y.ln2w, y.ln2b, act, n, E, eps, stream);
+                if (!gemm_bf16(act, y.wup, g, n, F, E)) return false;
+                launch_bias_gelu(g, y.bup, act, n, F, stream);
+                if (!gemm_bf16(act, y.wdown, g, n, E, F)) return false;
+                launch_bias_residual(x, g, y.bdown, n, E, stream);
+                if (!host_tap("layer_out." + std::to_string(l), x, (size_t) n * E, false)) return false;
+            }
+            if (hy4) launch_rmsnorm(x, postw, act, n, eps, stream);
+            else launch_layernorm(x, postw, postb, act, n, E, eps, stream);
+            if (!host_tap("post_ln", act, (size_t) n * E, true)) return false;
+            if (!gemm_bf16(act, wm0, g, m, 4 * E, 4 * E)) return false;
+            if (hy4) launch_bias_gelu_erf(g, bm0, act, m, 4 * E, stream);
+            else launch_bias_gelu(g, bm0, act, m, 4 * E, stream);
+            if (!gemm_bf16(act, wm2, g, m, proj, 4 * E)) return false;
+            if (hy4) launch_bias_copy_lines(g, bm2, newline, d_out, m, proj, ow, stream);
+            else launch_bias_copy(g, bm2, d_out, m, proj, stream);
         }
-        if (hy4) launch_rmsnorm(x, postw, act, n, eps, stream);
-        else launch_layernorm(x, postw, postb, act, n, E, eps, stream);
-        if (!host_tap("post_ln", act, (size_t) n * E, true)) return false;
-        if (!gemm_bf16(act, wm0, g, m, 4 * E, 4 * E)) return false;
-        if (hy4) launch_bias_gelu_erf(g, bm0, act, m, 4 * E, stream);
-        else launch_bias_gelu(g, bm0, act, m, 4 * E, stream);
-        if (!gemm_bf16(act, wm2, g, m, proj, 4 * E)) return false;
-        if (hy4) launch_bias_copy_lines(g, bm2, newline, d_out, m, proj, ow, stream);
-        else launch_bias_copy(g, bm2, d_out, m, proj, stream);
         out.resize((size_t) out_rows * proj);
         CK(cudaMemcpyAsync(out.data(), d_out, out.size() * 4, cudaMemcpyDeviceToHost, stream));
         CK(cudaStreamSynchronize(stream));
