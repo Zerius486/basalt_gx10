@@ -35,6 +35,7 @@ struct SamplerParams {
     int32_t think_close_id = -1;   // a single-token closing tag (a special token), when the vocabulary has one
     int32_t think_close_seq[4] = {-1, -1, -1, -1};   // or the closing tag spelled as ordinary tokens
     int32_t think_close_seq_n = 0;                   // (e.g. "</", "think", ">"); 0 disables the sequence
+    uint8_t think_phase = 0;       // 0 = direct/off, 1 = inside <think>, 2 = post-</think> answer
 
     int min_keep = 1;            // top_p keeps at least this many
     // The horde/koboldcpp truncation filters, list-scoped (the top_k survivors, in selection order).  All off
@@ -84,6 +85,36 @@ struct SamplerParams {
     int q_n = 0;
     int n_drawn = 0;
 };
+
+/// Advance per-request thinking phase on an accepted/committed token (`1 -> 2` once `</think>` completes).
+inline void observe_think_token(SamplerParams& sp, int& seq_matched, int32_t tok) {
+    if (sp.think_phase != 1) return;
+    bool hit = sp.think_close_id >= 0 && tok == sp.think_close_id;
+    if (!hit && sp.think_close_seq_n > 0) {
+        if (tok == sp.think_close_seq[seq_matched]) {
+            if (++seq_matched == sp.think_close_seq_n) hit = true;
+        } else {
+            seq_matched = tok == sp.think_close_seq[0] ? 1 : 0;
+        }
+    }
+    if (hit) {
+        sp.think_phase = 2;
+        seq_matched = 0;
+    }
+}
+
+/// Resolve effective sampling for a single window before passing to the verifier, preserving `think_phase`
+/// for downstream drafter / cum_scale telemetry while preventing shared `Verifier::phase_` cross-slot interference.
+inline SamplerParams resolve_phase_sampling(SamplerParams sp) {
+    if (sp.think_phase == 1 && sp.think_temperature >= 0.0f) {
+        sp.temperature = sp.think_temperature;
+        sp.greedy = sp.think_temperature <= 0.0f;
+    }
+    sp.think_temperature = -1.0f;
+    sp.think_close_id = -1;
+    sp.think_close_seq_n = 0;
+    return sp;
+}
 
 // logits (n_tokens, n_vocab) -> one sampled token id per row in `out`.
 //

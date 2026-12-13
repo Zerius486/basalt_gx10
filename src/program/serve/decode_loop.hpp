@@ -75,7 +75,10 @@ Flow Request::decode_loop(B& b) {
                 if (most >= 2) {
                     const int n_in = T - 1;
                     const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, max_new - produced_n - 1));
-                    const bool allow_extend = from_sfx || req_sp.greedy || req_temperature <= 0.0f;
+                    const bool sp_greedy = (req_sp.think_phase == 1 && req_sp.think_temperature >= 0.0f)
+                                               ? (req_sp.think_temperature <= 0.0f)
+                                               : (req_sp.greedy || req_temperature <= 0.0f);
+                    const bool allow_extend = from_sfx || sp_greedy;
                     const int max_extend_kept = allow_extend ? b.grammar_extend_limit(n_in, from_sfx, sfx_match) : 0;
                     const auto gr = gguard->refine_drafts(window.data() + 1, n_in, cap, b.can_grammar_draft(),
                                                           allow_extend, true, max_extend_kept);
@@ -168,7 +171,10 @@ Flow Request::decode_loop(B& b) {
                                            ? g_bias_ptr->data()
                                            : nullptr;
             bool cont_ok = false;
-            if constexpr (kSpec) cont_ok = e0 == 0 && b.can_continue_after_redraw(req_sp.greedy || req_temperature <= 0.0f);
+            const bool sp_greedy = (req_sp.think_phase == 1 && req_sp.think_temperature >= 0.0f)
+                                       ? (req_sp.think_temperature <= 0.0f)
+                                       : (req_sp.greedy || req_temperature <= 0.0f);
+            if constexpr (kSpec) cont_ok = e0 == 0 && b.can_continue_after_redraw(sp_greedy);
             int scan_from = e0;
             bool first_scan = true;
             while (scan_from <= a) {
@@ -247,6 +253,8 @@ Flow Request::decode_loop(B& b) {
         // the picks this window sends and the rows it keeps: a window that ends the reply keeps no row past its
         // last pick, and that pick is the next token, as at any window's end
         const ReplyRows rr = reply_rows(outv.data(), e0, emit_a, produced_n, max_new, eos_ids, ppl != nullptr);
+        for (int i = 0; i < rr.emit; ++i)
+            basalt::kernels::observe_think_token(req_sp, req_think_seq_matched, outv[(size_t) (e0 + i)]);
         const int keep = grammar_dead ? std::max(e0 + 1, rr.keep) : rr.keep;
         // the draft launches first; the commit, the adaptive round and the output go in its shadow
         const bool will_draft = !grammar_dead && !rr.ends && produced_n + rr.emit < max_new;

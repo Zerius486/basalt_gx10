@@ -249,16 +249,21 @@ size_t fp4_h_bytes(size_t rows) {
     return al256(fp4::a4_bytes((int64_t) rows, FF, MMQ_GROUP)) + al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) +
            al256((size_t) 2 * (MMQ_GROUP + 1) * 4);
 }
-// Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
+// Every MMQ-tier layer is NVFP4 (mixed-precision packs whose other layers run Q8_0 / MXFP8 flat kernels still qualify).
 bool fp4_every_layer() {
     static const bool all = [] {
         const auto& lay = basalt::kernels::cpu::expert_layout();
         const MmqPlan& mp = mmq_plan();
-        if (!lay.native || lay.fmt.empty() || !mp.any || mp.layer.size() < lay.fmt.size()) return false;
-        for (size_t l = 0; l < lay.fmt.size(); ++l)
-            if (!mp.layer[l] || lay.fmt[l].gu_type != GGML_TYPE_NVFP4 || lay.fmt[l].d_type != GGML_TYPE_NVFP4 ||
+        if (!lay.native || lay.fmt.empty() || !mp.any || mp.fallback || mp.layer.size() < lay.fmt.size()) return false;
+        for (size_t l = 0; l < lay.fmt.size(); ++l) {
+            if (!mp.layer[l]) {
+                if ((mp.mx8_any && mp.mx8[l]) || (mp.q8_any && mp.q8[l])) continue;
+                return false;
+            }
+            if (lay.fmt[l].gu_type != GGML_TYPE_NVFP4 || lay.fmt[l].d_type != GGML_TYPE_NVFP4 ||
                 lay.fmt[l].tail == 0)
                 return false;
+        }
         return true;
     }();
     return all;
@@ -279,7 +284,10 @@ size_t group_rows_cap(size_t T) {
 // The floats of Dm, the down products' rows.  The flat FP4 path's TMA down writes BF16 slot rows (T * K of N) and the
 // slots' assignment table after them (expert_fp4.cpp); a chunk below the streamed walk's size runs MMQ's FP32 rows.
 size_t dm_floats(size_t T, bool fp4_fused) {
-    if (!fp4_fused || !fp4::tma_fits((int) N, (int) FF)) return T * K * N;
+    const MmqPlan& mp = mmq_plan();
+    static const bool q8_dm16 = basalt::core::exp_flag("q8_dm16", 1) != 0;
+    if (!fp4_fused || !fp4::tma_fits((int) N, (int) FF) || mp.fallback || mp.mx8_any || (mp.q8_any && !q8_dm16))
+        return T * K * N;
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(stream_all_min(), FP4_MIN_TOKENS) - 1);
     const size_t bf16_rows = al256(T * K * N * sizeof(uint16_t)) + al256(T * K * sizeof(int32_t));
     return std::max<size_t>(ts * K * N, (bf16_rows + 3) / 4);

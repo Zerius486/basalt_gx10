@@ -36,6 +36,10 @@ class ThinkingTemperatureKeys(unittest.TestCase):
     def test_no_thinking_field_is_absent(self):
         self.assertEqual(self.keys({"temperature": 0.7}), ["temperature=0.7"])
 
+    def test_think_close_without_think_temp(self):
+        self.assertEqual(self.keys({"temperature": 0.7, "think_close": 100}),
+                         ["temperature=0.7", "think_close=100"])
+
 
 if __name__ == "__main__":
     unittest.main()

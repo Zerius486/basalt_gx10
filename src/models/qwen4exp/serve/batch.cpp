@@ -226,7 +226,7 @@ bool Engine::slot_windows_s0(Session* const* ss, const basalt::model::DecodeRequ
         {   // the slot's draws: the request's sampling and its draw counter (greedy without one)
             basalt::kernels::SamplerParams sp;
             sp.greedy = true;
-            if (r.sampling != nullptr) sp = *r.sampling;
+            if (r.sampling != nullptr) sp = basalt::kernels::resolve_phase_sampling(*r.sampling);
             s.last_sp_ = sp;
             sp.n_drawn = 0;
             sp.drafts = nullptr;

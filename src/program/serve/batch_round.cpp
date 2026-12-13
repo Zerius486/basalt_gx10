@@ -109,12 +109,14 @@ void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
     w.win[0] = sl.x;
     std::copy(w.from_sfx ? sl.sbuf : sl.dr, (w.from_sfx ? sl.sbuf : sl.dr) + (T - 1), w.win.begin() + 1);
     basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
+    const bool sp_greedy = (sp.think_phase == 1 && sp.think_temperature >= 0.0f) ? (sp.think_temperature <= 0.0f)
+                                                                                 : (sp.greedy || sp.temperature <= 0.0f);
     bool grammar_added = false;
     w.n_neural = w.from_sfx ? 0 : (T - 1);
     if (sl.guard != nullptr && sl.guard->on() && most >= 2 && !(is_tree && !w.from_sfx)) {
         const int n_in = T - 1;
         const int cap = (int) std::min<int64_t>((int64_t) (most - 1), std::max<int64_t>(0, sl.max_new - sl.produced - 1));
-        const bool allow_extend = w.from_sfx || sp.greedy || sp.temperature <= 0.0f;
+        const bool allow_extend = w.from_sfx || sp_greedy;
         int max_extend_kept = 0;
         if (allow_extend) {
             double joint = 1.0;
@@ -242,7 +244,9 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
                                        ? g_bias_ptr->data()
                                        : nullptr;
         const basalt::kernels::SamplerParams& sp = slot_sampling[(size_t) b];
-        const bool cont_ok = w.tree_acc < 0 && (!w.d.drawn_drafts || sp.greedy || sp.temperature <= 0.0f);
+        const bool sp_greedy = (sp.think_phase == 1 && sp.think_temperature >= 0.0f) ? (sp.think_temperature <= 0.0f)
+                                                                                     : (sp.greedy || sp.temperature <= 0.0f);
+        const bool cont_ok = w.tree_acc < 0 && (!w.d.drawn_drafts || sp_greedy);
         int scan_from = 0;
         bool first_scan = true;
         while (scan_from <= a) {
@@ -309,6 +313,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
     }
     for (int i = 0; i <= emit_a && fin == nullptr; ++i) {
         const int32_t y = out_[(size_t) i];
+        basalt::kernels::observe_think_token(slot_sampling[(size_t) b], sl.think_seq_matched, y);
         if (sl.lp_top >= 0)   // ahead of the BT line
             basalt::protocol::emit_text("BP " + std::to_string(b) +
                                         logprob_fields(lp_rows.data() + (size_t) i * basalt::kernels::kLogprobStride, y, sl.lp_top) + "\n");

@@ -1711,15 +1711,23 @@ class Service:
         this updates, and the answer-now signal that closes the thinking at its next clean point. A request with
         logprobs also gets ("logprobs", (channel, entry, index)) for each generated token ahead of the events of its
         text: channel "reasoning", "content" or "tool" (call `index`'s tokens), entry in OpenAI's shape
-        (serve/api/logprobs.py).
-        # A request that runs its thinking at its own temperature needs the tag that ends it: the engine reads the
-        # reply's picks, so the serve sends the token id, or the ordinary tokens that spell it.
-        if sampling is not None and sampling.get("thinking_temperature") is not None:
-            sampling = dict(sampling)
-            sampling.setdefault("think_close", self.think_close_id())
-            seq = self.think_close_seq()
-            if 1 < len(seq) <= 4:
-                sampling.setdefault("think_close_seq", ",".join(str(i) for i in seq))"""
+        (serve/api/logprobs.py)."""
+        # A thinking request (or one with thinking_temperature) passes the closing tag to the engine so C++
+        # switches temperature and phase telemetry in a single pass without a soft-stop roundtrip.
+        has_think_temp = sampling is not None and sampling.get("thinking_temperature") is not None
+        if thinking and (self.dialect.thinks_in_blocks or has_think_temp):
+            try:
+                close_id = self.think_close_id()
+            except ValueError:
+                if has_think_temp:
+                    raise
+                close_id = None
+            if close_id is not None:
+                sampling = dict(sampling or {})
+                sampling.setdefault("think_close", close_id)
+                seq = self.think_close_seq()
+                if 1 < len(seq) <= 4:
+                    sampling.setdefault("think_close_seq", ",".join(str(i) for i in seq))
         if live is not None:
             live.thinking = bool(thinking)
         spec = (sampling or {}).get(GRAMMAR_KEY)
@@ -1932,10 +1940,11 @@ class Service:
                             self.dialect.thinks_in_blocks and parser.state == "between" and thought == 0 and not answered)
                         numeric = isinstance(think_t, (int, float)) and not isinstance(think_t, bool)
                         phase_thinking = numeric and float(think_t) >= 0 and thinking and in_thinking
+                        native_phase = bool(sampling and sampling.get("think_close") is not None)
                         phase_stopped = False
-                        if phase_thinking:
+                        if phase_thinking and not native_phase:
                             pass_sampling = {**(sampling or {}), "temperature": float(think_t)}
-                        elif sampling and ("thinking_temperature" in sampling or "think_close" in sampling):
+                        elif not in_thinking and sampling and ("thinking_temperature" in sampling or "think_close" in sampling):
                             pass_sampling = {k: v for k, v in sampling.items()
                                              if k not in ("thinking_temperature", "think_close", "think_close_seq")}
                         gen = self.engine.generate(prompt, cap, pass_sampling, cancel, embeddings=emb,
@@ -2093,10 +2102,9 @@ class Service:
                                 if one_call and any(ev.kind == "tool_call" for ev in evs):
                                     finish = "stop"         # no second call after a forced one
                                     break
-                                if phase_thinking and not phase_stopped and soft is not None \
+                                if phase_thinking and not native_phase and not phase_stopped and soft is not None \
                                         and parser.state != "reasoning" and not parser.buf and not detok.pending():
-                                    soft.set()      # the tag closed the thinking: the next pass answers
-                                    phase_stopped = True
+                                    soft.set()      # fallback path when engine has no native think_close
                                 if budget and parser.state == "reasoning":
                                     thought += 1
                                     # only at a clean point: no held tag or split character; a pass the budget caps

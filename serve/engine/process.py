@@ -1106,6 +1106,11 @@ class ProcessEngine:
             seq = sampling.get("think_close_seq")
             if seq:
                 keys += f" think_close_seq={seq}"
+        elif tt is None and _number(tc) and int(tc) >= 0:
+            keys += f" think_close={int(tc)}"
+            seq = sampling.get("think_close_seq")
+            if seq:
+                keys += f" think_close_seq={seq}"
         seed = sampling.get("seed")
         if _number(seed) and seed == int(seed):
             keys += f" seed={int(seed)}"

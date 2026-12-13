@@ -34,6 +34,7 @@ void Session::reset() {
     drawn_pos_ = -1;
     drawn_anchor_ = -1;
     drawn_idx_ = -1;
+    last_sp_ = {};
 }
 
 // a start without slots (a KV format whose windows cannot batch) runs the verifier's solo windows: no batch rows
@@ -468,6 +469,17 @@ int Session::own_window(const float* chance, int n) const {
                             ? std::clamp((float) (ctx_load - ctx_lo) / (float) (ctx_hi - ctx_lo), 0.0f, 1.0f)
                             : (ctx_load >= ctx_hi ? 1.0f : 0.0f);
         dyn_scale = cum_lo + (cum_hi - cum_lo) * t;
+    }
+    // Phase-aware lossless cum_scale adjustment: tighten slightly inside <think> and widen post-</think>
+    // where structured answers/code yield higher DFlash2 acceptance.
+    static const bool cum_phase = !explicit_cum && (basalt::core::exp_flag("cum_phase", 1) != 0);
+    static const float cum_think_mul = (float) basalt::core::exp_flag("cum_think_mul", 1.05);
+    static const float cum_ans_mul = (float) basalt::core::exp_flag("cum_ans_mul", 0.75);
+    static const float cum_off_mul = (float) basalt::core::exp_flag("cum_off_mul", 1.00);
+    if (cum_phase) {
+        const uint8_t phase = solo_now() ? e_.solo_sp_.think_phase : last_sp_.think_phase;
+        const float pm = phase == 1 ? cum_think_mul : (phase == 2 ? cum_ans_mul : cum_off_mul);
+        dyn_scale = std::clamp(dyn_scale * pm, 0.45f, 1.35f);
     }
     const float threshold = (e_.dm_on ? 0.65f * cum.th() : cum.th()) * dyn_scale;
     while (T < cap && T - 1 < n && basalt::core::draft_keep(cum.table, chance, T - 1, threshold)) ++T;

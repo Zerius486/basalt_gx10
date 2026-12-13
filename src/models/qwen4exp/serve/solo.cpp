@@ -127,7 +127,7 @@ Result Engine::solo_window(int b, const basalt::model::DecodeRequest& r) {
     if (!finish_loan_return(!ver.loan_cpu_misses(), e)) return {Status::Error, e};
     basalt::kernels::SamplerParams sp;
     sp.greedy = true;
-    if (r.sampling != nullptr) sp = *r.sampling;
+    if (r.sampling != nullptr) sp = basalt::kernels::resolve_phase_sampling(*r.sampling);
     solo_sp_ = sp;
     sp.n_drawn = 0;
     sp.drafts = nullptr;
