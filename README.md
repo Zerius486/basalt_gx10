@@ -1,3 +1,16 @@
+# basalt_gx10 — NVIDIA GB10 (DGX Spark / GX10, SM121) Optimized Fork of Basalt
+
+> **Upstream Attribution**: This repository is an unofficial performance-tuned fork of **[Basalt](https://github.com/jesdga95/basalt) v0.7.3** (MIT License, Copyright (c) 2026 Jesús Gulfo).
+> Deployment templates, benchmark suites, and standalone modular patches live in **[Zerius486/gx10_qwen4_35b_a3b](https://github.com/Zerius486/gx10_qwen4_35b_a3b)**.
+>
+> **Summary of GB10 / SM121 Additions (`v1.0.0` – `v1.2.0`)**:
+> - **`Q8_0-HCFP8` & `MIX8-32` Conversion (`tools/convert/`)**: Added `ExpertsQ8_0` and `--splice ... --experts-q8-0` conversion from official `Qwen4-35B-A3B-FP8`/`BF16` checkpoints with integrated `DFlash2` drafter attachment.
+> - **SM121 MoE Kernels & Dynamic Speculation**: Added `prefill_q8_moe` v2 (fused SwiGLU->Q8_0 & BF16 down-projection), dual-regime `Q8_0` decode (`expert_tile_q8.cuh` `IMMA.16832` above `q8_tile_min`), and KV-load-aware dynamic `cum_scale` (`cum_dyn=1`).
+> - **Single-Pass Thinking Switching & Mixed-Layer Prefill**: Per-slot `SamplerParams::think_phase` eliminating dual-pass restarts, lossless phase-aware `cum_scale` (`cum_phase=1`), and mixed `Q8_0`+`NVFP4` (`MIX8-32`) fused prefill (`pp16384` `6506 t/s`, `tg struct` `231 tok/s`).
+> - **SM121 Resident Vision Optimization**: Tuned `attention_k` (22.5 KB SMEM aliasing, 4-CTA/SM occupancy `REG:127`/`STACK:0`, `cp.async`, `ldmatrix.x4`, FP16 `P@V`), division-free `qkv_epilogue_k`, `float4` elementwise kernels, fused residual+LayerNorm (`1080p` `455 ms -> 357 ms`), sidecar `--media-cache` RAM retention (`4.1–4.5 ms` warm hits), and `BASALT_VISION_TMPDIR` support.
+
+---
+
 <p align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="assets/basalt-lockup-dark.png"><img src="assets/basalt-lockup-light.png" alt="Basalt" width="480"></picture></p>
 
 Basalt is a local inference engine for large language models: **Qwen3.8-Flash-Next**, **DeepSeek-V4.1-Flash**, **Qwen3.8-27B**, **Qwen4-35B-A3B**, **Qwen3.6-35B-A3B**, **Hy4-flash**, **Inkling 2 Mini**, **ERNIE-5.5-Flash**, **Gemma 4** and **GLM-5.3-Flash**. It runs
